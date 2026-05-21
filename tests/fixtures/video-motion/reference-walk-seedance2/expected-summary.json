@@ -1,0 +1,13 @@
+{
+  "fixture": "reference-walk-seedance2",
+  "source": "Dreamina seedance2.0_vip 1080p multimodal2video, generated from a character turnaround reference",
+  "expected_frame_count": 8,
+  "expected_sheet_size": [2048, 256],
+  "qa_gates": {
+    "cycle.valid_ratio": { "min": 0.95 },
+    "cycle.mask_quality": { "min": 0.90 },
+    "qa.anchor_jitter": { "max": 0.03 },
+    "qa.body_height_drift": { "max": 0.08 },
+    "qa.loop_closure_score": { "max": 0.08 }
+  }
+}

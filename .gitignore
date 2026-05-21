@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local generation runs and ad-hoc exports are intentionally not part of the minimal repo.
+runs/
+outputs/
+tmp/
+*.log
+
+# Keep source fixtures explicit; do not accidentally commit generated videos outside tests/fixtures.
+*.mp4
+!tests/fixtures/**/*.mp4

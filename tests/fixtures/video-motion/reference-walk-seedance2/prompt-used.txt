@@ -1,0 +1,7 @@
+Use the provided character turnaround image as the only identity reference.
+
+Preserve the same chibi blue-haired angel girl identity: cyan-blue long hair, halo, small star hairpins, sailor school uniform, yellow cardigan, navy skirt, white socks, brown shoes, cute anime face proportions.
+
+Create a clean 2D anime game sprite animation video for a side-scroller. Orthographic side view, the character faces right, full body visible, walking in place as one clean loop. The body scale is stable, the feet contact line is stable, and the motion is readable as a game walk cycle.
+
+Use a solid chroma green background exactly #00FF00. No floor, no shadow, no props, no text, no labels, no camera movement, no zoom, no cuts, no scene transition. The character remains centered in frame with enough green margin around the full body. One smooth walk cycle repeats cleanly.
