@@ -1,0 +1,20 @@
+{
+  "pipeline": "video_motion",
+  "source": "Dreamina/Seedance typing-work regression fixture",
+  "expected_outputs": {
+    "frames": 8,
+    "sheet_size": [2048, 256]
+  },
+  "qa_gates": {
+    "internal_bg_residue_ratio": {
+      "max": 0.003
+    },
+    "internal_alpha_hole_ratio": {
+      "max": 0.006
+    },
+    "internal_alpha_hole_max_ratio": {
+      "max": 0.015
+    }
+  },
+  "notes": "Covers closed green-screen islands inside halo and desk/arm gaps while protecting hair, clothes, hands, and keyboard."
+}
