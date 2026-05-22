@@ -888,6 +888,14 @@ def cmd_process_video(args: argparse.Namespace) -> None:
         args.segmentation_mode,
         "--max-effective-threshold",
         str(args.max_effective_threshold),
+        "--internal-hole-mode",
+        args.internal_hole_mode,
+        "--internal-hole-threshold",
+        str(args.internal_hole_threshold),
+        "--min-internal-hole-area",
+        str(args.min_internal_hole_area),
+        "--max-internal-hole-area-ratio",
+        str(args.max_internal_hole_area_ratio),
         "--detail-threshold-delta",
         str(args.detail_threshold_delta),
         "--morph-kernel",
@@ -977,6 +985,10 @@ def build_parser() -> argparse.ArgumentParser:
     process_video_parser.add_argument("--threshold", type=int, default=90)
     process_video_parser.add_argument("--segmentation-mode", choices=["edge_safe", "legacy"], default="edge_safe")
     process_video_parser.add_argument("--max-effective-threshold", type=int, default=140)
+    process_video_parser.add_argument("--internal-hole-mode", choices=["off", "conservative", "aggressive"], default="conservative")
+    process_video_parser.add_argument("--internal-hole-threshold", type=int, default=55)
+    process_video_parser.add_argument("--min-internal-hole-area", type=int, default=12)
+    process_video_parser.add_argument("--max-internal-hole-area-ratio", type=float, default=0.06)
     process_video_parser.add_argument("--detail-threshold-delta", type=int, default=35)
     process_video_parser.add_argument("--morph-kernel", type=int, default=3)
     process_video_parser.add_argument("--min-component-area", type=int, default=80)

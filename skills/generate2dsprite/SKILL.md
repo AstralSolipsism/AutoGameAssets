@@ -213,10 +213,11 @@ python scripts/generate2dsprite.py process-video \
   --frames 8 \
   --cell-size 256 \
   --bg-color "#00FF00" \
+  --internal-hole-mode conservative \
   --anchor feet
 ```
 
-The video processor runs the phase-aware extraction pipeline: chroma/background segmentation, actor component tracking, feet-anchor smoothing, self-similarity cycle detection, motion-phase frame selection, shared crop/scale/pivot normalization, and QA output. It writes both `sprite-meta.json` and ASF-level `pipeline-meta.json`.
+The video processor runs the phase-aware extraction pipeline: edge-connected chroma background removal, conservative internal green-screen island carving, actor component tracking, feet-anchor smoothing, self-similarity cycle detection, motion-phase frame selection, shared crop/scale/pivot normalization, and QA output. It writes both `sprite-meta.json` and ASF-level `pipeline-meta.json`.
 
 ### 5. QC the result
 
@@ -236,6 +237,8 @@ For `video_motion`, also check:
 - `anchor_jitter <= 0.03`
 - `body_height_drift <= 0.08`
 - `loop_closure_score <= 0.08`
+- `internal_bg_residue_ratio <= 0.003`
+- `internal_alpha_hole_ratio <= 0.006`
 - `contact-sheet.png`, `anchor-overlay.gif`, `sprite-meta.json`, and `pipeline-meta.json` exist
 
 If not, rerun with different processor settings or regenerate the raw sheet.
@@ -243,7 +246,7 @@ If not, rerun with different processor settings or regenerate the raw sheet.
 For `video_motion`, classify failure before retrying:
 
 - video source failure -> regenerate the Dreamina video with stricter prompt constraints
-- extraction failure -> adjust bg color, threshold, attach distance, or cycle bounds
+- extraction failure -> adjust bg color, threshold, internal-hole mode, attach distance, or cycle bounds
 - delivery-format failure -> reassemble or re-export only; do not regenerate the video
 
 ### 6. Return the right bundle

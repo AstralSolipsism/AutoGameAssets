@@ -60,6 +60,7 @@ class Observation:
     alpha_mask: np.ndarray
     track_mask: np.ndarray
     detail_mask: np.ndarray
+    carved_internal_holes: np.ndarray
 
     @property
     def valid(self) -> bool:
@@ -375,6 +376,17 @@ def mask_bbox(mask: np.ndarray) -> BBOX | None:
     return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
 
 
+def key_dominance_mask(frame: np.ndarray, bg: np.ndarray, margin: float = 8.0) -> np.ndarray:
+    dominant = int(np.argmax(bg))
+    others = [channel for channel in range(3) if channel != dominant]
+    if float(bg[dominant] - max(bg[others[0]], bg[others[1]])) < margin:
+        return np.ones(frame.shape[:2], dtype=bool)
+    work = frame.astype(np.float32)
+    return (work[:, :, dominant] >= work[:, :, others[0]] + margin) & (
+        work[:, :, dominant] >= work[:, :, others[1]] + margin
+    )
+
+
 def remove_actor_background_leaks(frame: np.ndarray, actor_mask: np.ndarray, bg_color: RGB, threshold: int) -> np.ndarray:
     bbox = mask_bbox(actor_mask)
     if bbox is None:
@@ -396,6 +408,106 @@ def remove_actor_background_leaks(frame: np.ndarray, actor_mask: np.ndarray, bg_
     refined_crop = refined[y0:y1, x0:x1]
     refined_crop[leak] = False
     return refined
+
+
+def internal_bg_candidate_masks(
+    frame: np.ndarray,
+    bg_color: RGB,
+    threshold: int,
+    mode: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    bg = np.asarray(bg_color, dtype=np.float32)
+    dist = np.linalg.norm(frame.astype(np.float32) - bg[None, None, :], axis=2)
+    dominance_margin = 5.0 if mode == "aggressive" else 8.0
+    dominance = key_dominance_mask(frame, bg, margin=dominance_margin)
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    grad_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    grad_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    edge_strength = cv2.GaussianBlur(cv2.magnitude(grad_x, grad_y), (3, 3), 0)
+    texture_limit = 30.0 if mode == "aggressive" else 22.0
+    low_texture = edge_strength <= texture_limit
+
+    seed_threshold = max(8.0, float(threshold))
+    grow_threshold = seed_threshold * (1.45 if mode == "aggressive" else 1.22)
+    seed = (dist <= seed_threshold) & dominance & low_texture
+    grow = (dist <= grow_threshold) & dominance
+    return seed, grow
+
+
+def carve_internal_bg_holes(
+    frame: np.ndarray,
+    actor_mask: np.ndarray,
+    bg_color: RGB,
+    threshold: int,
+    mode: str,
+    min_area: int,
+    max_area_ratio: float,
+) -> np.ndarray:
+    holes = np.zeros(actor_mask.shape, dtype=bool)
+    if mode == "off" or not np.any(actor_mask):
+        return holes
+
+    bbox = mask_bbox(actor_mask)
+    if bbox is None:
+        return holes
+    x0, y0, x1, y1 = bbox
+    crop_frame = frame[y0:y1, x0:x1]
+    crop_actor = actor_mask[y0:y1, x0:x1]
+    actor_area = int(np.count_nonzero(crop_actor))
+    if crop_frame.size == 0 or actor_area <= 0:
+        return holes
+
+    seed_bg, grow_bg = internal_bg_candidate_masks(crop_frame, bg_color, threshold, mode)
+    candidates = grow_bg & crop_actor
+    seeds = seed_bg & crop_actor
+    if not np.any(candidates) or not np.any(seeds):
+        return holes
+
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(candidates.astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return holes
+
+    accepted = np.zeros(crop_actor.shape, dtype=bool)
+    kernel_size = 7 if mode == "aggressive" else 5
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    max_area = max(int(min_area), int(round(actor_area * max(0.0, max_area_ratio))))
+    min_seed_ratio = 0.06 if mode == "aggressive" else 0.12
+    min_ring_foreground_ratio = 0.38 if mode == "aggressive" else 0.50
+    h, w = crop_actor.shape
+
+    for label in range(1, n):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area < min_area or area > max_area:
+            continue
+        x = int(stats[label, cv2.CC_STAT_LEFT])
+        y = int(stats[label, cv2.CC_STAT_TOP])
+        bw = int(stats[label, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if x <= 0 or y <= 0 or x + bw >= w or y + bh >= h:
+            continue
+
+        component = labels == label
+        seed_count = int(np.count_nonzero(component & seeds))
+        if seed_count < max(3, int(round(area * min_seed_ratio))):
+            continue
+
+        dilated = cv2.dilate(component.astype(np.uint8), ring_kernel, iterations=1).astype(bool)
+        ring = dilated & (~component) & crop_actor
+        ring_count = int(np.count_nonzero(ring))
+        if ring_count == 0:
+            continue
+        foreground_ring = ring & (~grow_bg)
+        foreground_ratio = float(np.count_nonzero(foreground_ring)) / float(ring_count)
+        if foreground_ratio < min_ring_foreground_ratio:
+            continue
+
+        accepted |= component
+
+    if np.any(accepted):
+        holes_crop = holes[y0:y1, x0:x1]
+        holes_crop[accepted] = True
+    return holes
 
 
 def estimate_anchor(mask: np.ndarray, bbox: BBOX | None, anchor_mode: str) -> POINT | None:
@@ -706,6 +818,10 @@ def analyze_video(
     skip_edge_ratio: float,
     segmentation_mode: str,
     max_effective_threshold: int,
+    internal_hole_mode: str,
+    internal_hole_threshold: int,
+    min_internal_hole_area: int,
+    max_internal_hole_area_ratio: float,
 ) -> AnalysisResult:
     frames, fps = read_video(input_path)
     observed_bg_color = estimate_bg_color(frames)
@@ -751,8 +867,18 @@ def analyze_video(
         else:
             previous_primary = None
 
+        carved_internal_holes = np.zeros(actor_mask.shape, dtype=bool)
         if segmentation_mode == "edge_safe":
-            actor_alpha_mask = actor_mask.copy()
+            carved_internal_holes = carve_internal_bg_holes(
+                frame,
+                actor_mask,
+                bg_color,
+                internal_hole_threshold,
+                internal_hole_mode,
+                min_internal_hole_area,
+                max_internal_hole_area_ratio,
+            )
+            actor_alpha_mask = actor_mask & (~carved_internal_holes)
         else:
             actor_alpha_mask = layers.alpha_mask & actor_mask
         actor_detail_mask = layers.detail_mask & cv2.dilate(
@@ -794,6 +920,7 @@ def analyze_video(
                 alpha_mask=actor_alpha_mask,
                 track_mask=actor_mask,
                 detail_mask=actor_detail_mask,
+                carved_internal_holes=carved_internal_holes,
             )
         )
 
@@ -828,6 +955,10 @@ def analyze_video(
         "max_effective_threshold": threshold_cap,
         "detail_threshold_delta": detail_threshold_delta,
         "detail_threshold": mask_layers[0].detail_threshold if mask_layers else max(1, threshold - detail_threshold_delta),
+        "internal_hole_mode": internal_hole_mode,
+        "internal_hole_threshold": internal_hole_threshold,
+        "min_internal_hole_area": min_internal_hole_area,
+        "max_internal_hole_area_ratio": max_internal_hole_area_ratio,
         "morph_kernel": morph_kernel,
         "min_component_area": min_component_area,
         "attach_distance": attach_distance,
@@ -853,6 +984,7 @@ def observation_to_json(obs: Observation) -> dict[str, Any]:
         "alpha_area": int(np.count_nonzero(obs.alpha_mask)),
         "track_area": int(np.count_nonzero(obs.track_mask)),
         "detail_area": int(np.count_nonzero(obs.detail_mask)),
+        "carved_internal_hole_area": int(np.count_nonzero(obs.carved_internal_holes)),
         "component_count": obs.component_count,
         "bound_component_count": obs.bound_component_count,
         "sharpness": obs.sharpness,
@@ -1210,6 +1342,7 @@ def normalize_selected_frames(
                 "alpha_area": int(np.count_nonzero(obs.alpha_mask)),
                 "track_area": int(np.count_nonzero(obs.track_mask)),
                 "detail_area": int(np.count_nonzero(obs.detail_mask)),
+                "carved_internal_hole_area": int(np.count_nonzero(obs.carved_internal_holes)),
                 "sharpness": obs.sharpness,
                 "flow_energy": obs.flow_energy,
                 "edge_soft_pixel_ratio": alpha_metrics["edge_soft_pixel_ratio"],
@@ -1390,17 +1523,6 @@ def compute_jitter_scores(result: AnalysisResult, selected: list[int], geometry:
     }
 
 
-def key_dominance_mask(frame: np.ndarray, bg: np.ndarray, margin: float = 8.0) -> np.ndarray:
-    dominant = int(np.argmax(bg))
-    others = [channel for channel in range(3) if channel != dominant]
-    if float(bg[dominant] - max(bg[others[0]], bg[others[1]])) < margin:
-        return np.ones(frame.shape[:2], dtype=bool)
-    work = frame.astype(np.float32)
-    return (work[:, :, dominant] >= work[:, :, others[0]] + margin) & (
-        work[:, :, dominant] >= work[:, :, others[1]] + margin
-    )
-
-
 def compute_hole_leak_qa(result: AnalysisResult, selected: list[int]) -> dict[str, Any]:
     threshold = int(result.params.get("effective_threshold", result.params.get("threshold", 90)))
     bg = np.asarray(result.bg_color, dtype=np.float32)
@@ -1446,7 +1568,7 @@ def compute_internal_alpha_hole_qa(result: AnalysisResult, selected: list[int]) 
         obs = result.observations[index]
         if obs.bbox is None:
             continue
-        internal_holes = obs.track_mask & (~obs.alpha_mask)
+        internal_holes = obs.track_mask & (~obs.alpha_mask) & (~obs.carved_internal_holes)
         hole_count = int(np.count_nonzero(internal_holes))
         track_count = int(np.count_nonzero(obs.track_mask))
         pixels += hole_count
@@ -1462,8 +1584,60 @@ def compute_internal_alpha_hole_qa(result: AnalysisResult, selected: list[int]) 
     }
 
 
+def compute_carved_internal_hole_qa(result: AnalysisResult, selected: list[int]) -> dict[str, Any]:
+    ratios: list[float] = []
+    pixels = 0
+    for index in selected:
+        obs = result.observations[index]
+        carved_count = int(np.count_nonzero(obs.carved_internal_holes))
+        track_count = int(np.count_nonzero(obs.track_mask))
+        pixels += carved_count
+        ratios.append(carved_count / max(1.0, float(track_count)))
+    return {
+        "carved_internal_hole_pixels": pixels,
+        "carved_internal_hole_ratio": float(np.mean(ratios)) if ratios else 0.0,
+        "carved_internal_hole_max_ratio": float(np.max(ratios)) if ratios else 0.0,
+    }
+
+
+def compute_internal_bg_residue_qa(result: AnalysisResult, selected: list[int]) -> dict[str, Any]:
+    threshold = int(result.params.get("internal_hole_threshold", 55))
+    mode = str(result.params.get("internal_hole_mode", "conservative"))
+    detect_mode = "conservative" if mode == "off" else mode
+    ratios: list[float] = []
+    pixels = 0
+    visible_pixels = 0
+    for index in selected:
+        obs = result.observations[index]
+        visible = obs.alpha_mask & obs.track_mask
+        visible_count = int(np.count_nonzero(visible))
+        if visible_count == 0:
+            continue
+        seed_bg, _ = internal_bg_candidate_masks(result.frames[index], result.bg_color, threshold, detect_mode)
+        residue = visible & seed_bg
+        residue_count = int(np.count_nonzero(residue))
+        pixels += residue_count
+        visible_pixels += visible_count
+        ratios.append(residue_count / max(1.0, float(visible_count)))
+
+    mean_ratio = float(np.mean(ratios)) if ratios else 0.0
+    max_ratio = float(np.max(ratios)) if ratios else 0.0
+    return {
+        "internal_bg_residue_ratio": mean_ratio,
+        "internal_bg_residue_max_ratio": max_ratio,
+        "internal_bg_residue_pixels": pixels,
+        "internal_bg_visible_pixels": visible_pixels,
+        "internal_bg_residue_fail": bool(mean_ratio > 0.003),
+    }
+
+
 def video_motion_qa_gates(qa: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {
+        "internal_bg_residue_ratio": {
+            "max": 0.003,
+            "actual": float(qa.get("internal_bg_residue_ratio", 1.0)),
+            "pass": float(qa.get("internal_bg_residue_ratio", 1.0)) <= 0.003,
+        },
         "internal_alpha_hole_ratio": {
             "max": 0.006,
             "actual": float(qa.get("internal_alpha_hole_ratio", 1.0)),
@@ -1496,8 +1670,20 @@ def save_mask_layer_debug(result: AnalysisResult, selected: list[int], output_di
             draw.text((5, 4), label, fill=(255, 255, 255))
             return img
 
+        carved_overlay = frame.copy().convert("RGBA")
+        if np.any(obs.carved_internal_holes):
+            carved_img = Image.fromarray((obs.carved_internal_holes.astype(np.uint8) * 190), mode="L").resize(
+                thumb_size, Image.Resampling.NEAREST
+            )
+            blue = Image.new("RGBA", thumb_size, (32, 112, 255, 0))
+            blue.putalpha(carved_img)
+            carved_overlay.alpha_composite(blue)
+        draw = ImageDraw.Draw(carved_overlay)
+        draw.rectangle((0, 0, 106, 20), fill=(0, 0, 0, 255))
+        draw.text((5, 4), "carved holes", fill=(255, 255, 255, 255))
+
         hole_overlay = frame.copy().convert("RGBA")
-        holes = obs.track_mask & (~obs.alpha_mask)
+        holes = obs.track_mask & (~obs.alpha_mask) & (~obs.carved_internal_holes)
         if np.any(holes):
             hole_img = Image.fromarray((holes.astype(np.uint8) * 190), mode="L").resize(thumb_size, Image.Resampling.NEAREST)
             red = Image.new("RGBA", thumb_size, (255, 32, 32, 0))
@@ -1512,6 +1698,7 @@ def save_mask_layer_debug(result: AnalysisResult, selected: list[int], output_di
             mask_img(obs.alpha_mask, "alpha"),
             mask_img(obs.detail_mask, "detail"),
             mask_img(obs.track_mask, "track"),
+            carved_overlay.convert("RGB"),
             hole_overlay.convert("RGB"),
         ]
         canvas = Image.new("RGB", (thumb_size[0] * len(tiles), thumb_size[1]), (20, 22, 26))
@@ -1562,10 +1749,14 @@ def extract_outputs(
     qa = compute_jitter_scores(result, selected, geometry)
     alpha_qa = compute_hole_leak_qa(result, selected)
     internal_alpha_qa = compute_internal_alpha_hole_qa(result, selected)
+    carved_hole_qa = compute_carved_internal_hole_qa(result, selected)
+    internal_bg_residue_qa = compute_internal_bg_residue_qa(result, selected)
     soft_ratios = [float(item.get("edge_soft_pixel_ratio", 0.0)) for item in details]
     spill_scores = [float(item.get("green_spill_score", 0.0)) for item in details]
     qa.update(alpha_qa)
     qa.update(internal_alpha_qa)
+    qa.update(carved_hole_qa)
+    qa.update(internal_bg_residue_qa)
     qa["edge_soft_pixel_ratio"] = float(np.mean(soft_ratios)) if soft_ratios else 0.0
     qa["green_spill_score"] = float(np.mean(spill_scores)) if spill_scores else 0.0
     qa_gates = video_motion_qa_gates(qa)
@@ -1578,6 +1769,9 @@ def extract_outputs(
         "observed_bg_color": result.params.get("observed_bg_color", color_to_hex(result.bg_color)),
         "segmentation_mode": result.params.get("segmentation_mode", "edge_safe"),
         "effective_threshold": int(result.params.get("effective_threshold", 0)),
+        "internal_hole_mode": result.params.get("internal_hole_mode", "conservative"),
+        "internal_hole_threshold": int(result.params.get("internal_hole_threshold", 55)),
+        "max_internal_hole_area_ratio": float(result.params.get("max_internal_hole_area_ratio", 0.06)),
         "alpha_mode": "soft" if soft_alpha else "hard",
         "soft_edge_radius": soft_edge_radius,
         "detail_threshold": int(result.params.get("detail_threshold", 0)),
@@ -1608,6 +1802,9 @@ def extract_outputs(
         "observed_bg_color": result.params.get("observed_bg_color", color_to_hex(result.bg_color)),
         "segmentation_mode": result.params.get("segmentation_mode", "edge_safe"),
         "effective_threshold": int(result.params.get("effective_threshold", 0)),
+        "internal_hole_mode": result.params.get("internal_hole_mode", "conservative"),
+        "internal_hole_threshold": int(result.params.get("internal_hole_threshold", 55)),
+        "max_internal_hole_area_ratio": float(result.params.get("max_internal_hole_area_ratio", 0.06)),
         "alpha_mode": "soft" if soft_alpha else "hard",
         "soft_edge_radius": soft_edge_radius,
         "loop": True,
@@ -1645,6 +1842,10 @@ def build_common_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--threshold", type=int, default=90)
     parser.add_argument("--segmentation-mode", choices=["edge_safe", "legacy"], default="edge_safe")
     parser.add_argument("--max-effective-threshold", type=int, default=140)
+    parser.add_argument("--internal-hole-mode", choices=["off", "conservative", "aggressive"], default="conservative")
+    parser.add_argument("--internal-hole-threshold", type=int, default=55)
+    parser.add_argument("--min-internal-hole-area", type=int, default=12)
+    parser.add_argument("--max-internal-hole-area-ratio", type=float, default=0.06)
     parser.add_argument("--detail-threshold-delta", type=int, default=35)
     parser.add_argument("--morph-kernel", type=int, default=3)
     parser.add_argument("--min-component-area", type=int, default=80)
@@ -1697,6 +1898,10 @@ def args_to_analysis_result(args: argparse.Namespace) -> AnalysisResult:
         skip_edge_ratio=args.skip_edge_ratio,
         segmentation_mode=args.segmentation_mode,
         max_effective_threshold=args.max_effective_threshold,
+        internal_hole_mode=args.internal_hole_mode,
+        internal_hole_threshold=args.internal_hole_threshold,
+        min_internal_hole_area=args.min_internal_hole_area,
+        max_internal_hole_area_ratio=args.max_internal_hole_area_ratio,
     )
 
 
@@ -1708,6 +1913,10 @@ def apply_analysis_defaults(args: argparse.Namespace, payload: dict[str, Any]) -
         "threshold",
         "segmentation_mode",
         "max_effective_threshold",
+        "internal_hole_mode",
+        "internal_hole_threshold",
+        "min_internal_hole_area",
+        "max_internal_hole_area_ratio",
         "detail_threshold_delta",
         "morph_kernel",
         "min_component_area",

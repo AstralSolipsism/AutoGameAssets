@@ -62,6 +62,6 @@ python generate2dsprite.py process-video `
 
 ## Notes
 
-- `video_motion` defaults to `edge_safe` segmentation. It removes edge-connected chroma background while protecting actor interior pixels, avoiding transparent holes in hair, clothing, and close-up limbs.
-- `pipeline-meta.json` records `requested_bg_color`, `observed_bg_color`, `segmentation_mode`, `effective_threshold`, and alpha-hole QA gates.
+- `video_motion` defaults to `edge_safe` segmentation. It removes edge-connected chroma background, then conservatively carves high-confidence closed internal green-screen islands such as halo centers and desk gaps.
+- `pipeline-meta.json` records `requested_bg_color`, `observed_bg_color`, `segmentation_mode`, `effective_threshold`, internal-hole settings, alpha-hole QA, and internal background residue QA.
 - Dreamina CLI is intentionally not a Python dependency; it is an external authenticated generator.
